@@ -42,7 +42,7 @@ jobs:
         with:
           repository: koffi-13/getech-sms-mobile
           ref: ${{ inputs.ref || 'main' }}
-          token: ${{ secrets.GETCH_SOURCES_TOKEN }}
+          token: ${{ secrets.GETECH_SOURCES_TOKEN }}
 
       - name: JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -128,7 +128,7 @@ jobs:
       - name: Attach APK to the desktop tag release
         if: ${{ inputs.tag != '' }}
         env:
-          GH_TOKEN: ${{ secrets.GETCH_SOURCES_TOKEN }}
+          GH_TOKEN: ${{ secrets.GETECH_SOURCES_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail

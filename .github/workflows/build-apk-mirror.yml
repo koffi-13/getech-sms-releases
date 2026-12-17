@@ -1,0 +1,138 @@
+name: Build APK (miroir du dépôt mobile)
+
+# [Ops-QUOTA] Construction de l'APK GeTech-SMS Mobile à partir du dépôt
+# PRIVÉ koffi-13/getech-sms-mobile, exécutée ici car ce dépôt est PUBLIC :
+# les minutes GitHub Actions des dépôts publics sont gratuites et illimitées,
+# alors que le quota mensuel des dépôts privés (2 000 min, plan gratuit) est
+# épuisé pour le mois en cours.
+#
+# Transparence :
+#   * le code source reste privé (checkout par jeton, rien n'est publié) ;
+#   * l'artefact produit est de toute façon PUBLIC (l'APK est distribué sur
+#     ce canal de téléchargement) ;
+#   * les mêmes étapes que le workflow natif du dépôt mobile
+#     (.github/workflows/build-apk.yml) sont utilisées, à l'exception des
+#     tests (déjà exécutés sur la branche avant fusion).
+# Une fois le quota privé réinitialisé, le workflow natif du dépôt mobile
+# reprend le relais — celui-ci reste disponible en secours.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Référence du dépôt mobile à builder (défaut : main)"
+        required: false
+        default: "main"
+      tag:
+        description: "Tag de release desktop à laquelle attacher l'APK (ex : v1.3.0 ; vide = pas d'attachement)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK (arm + arm64, signé)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout du dépôt mobile (privé)
+        uses: actions/checkout@v4
+        with:
+          repository: koffi-13/getech-sms-mobile
+          ref: ${{ inputs.ref || 'main' }}
+          token: ${{ secrets.GETCH_SOURCES_TOKEN }}
+
+      - name: JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Flutter 3.41.9 (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.9'
+          channel: stable
+          cache: true
+
+      - name: Versions
+        run: |
+          flutter --version
+          java -version
+
+      - name: Dépendances
+        run: flutter pub get
+
+      - name: Codegen Drift (database.g.dart & co, ignorés par .gitignore)
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      - name: Configure release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret"; exit 1; }
+          test -n "$ANDROID_STORE_PASSWORD" || { echo "::error::Missing ANDROID_STORE_PASSWORD secret"; exit 1; }
+          test -n "$ANDROID_KEY_ALIAS" || { echo "::error::Missing ANDROID_KEY_ALIAS secret"; exit 1; }
+          test -n "$ANDROID_KEY_PASSWORD" || { echo "::error::Missing ANDROID_KEY_PASSWORD secret"; exit 1; }
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
+
+      - name: Build APK release (arm + arm64)
+        env:
+          ANDROID_KEYSTORE_PATH: app/release-keystore.jks
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GRADLE_OPTS: -Dorg.gradle.workers.max=4
+        run: |
+          # APK « universel » téléphones : armeabi-v7a (appareils anciens /
+          # tablettes 32 bits) + arm64-v8a (appareils récents).
+          # Retry : Maven Central renvoie parfois des 429 transitoires.
+          for i in 1 2 3 4 5; do
+            echo "=== tentative de build $i/5 ==="
+            if flutter build apk --release --target-platform android-arm,android-arm64; then
+              echo "BUILD OK à la tentative $i"
+              exit 0
+            fi
+            echo "échec — pause 120 s avant retry"
+            sleep 120
+          done
+          echo "ÉCHEC après 5 tentatives"
+          exit 1
+
+      - name: Garde-fous APK
+        run: |
+          set -euo pipefail
+          cp build/app/outputs/flutter-apk/app-release.apk getech-sms-android.apk
+          SIZE=$(stat -c%s getech-sms-android.apk)
+          echo "getech-sms-android.apk : $SIZE octets ($((SIZE / 1024 / 1024)) Mo)"
+          if [ "$SIZE" -lt 10000000 ]; then
+            echo "::error::APK anormalement petit — build incomplet"
+            exit 1
+          fi
+
+      - name: Upload APK (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: getech-sms-android-release
+          path: getech-sms-android.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Attach APK to the desktop tag release
+        if: ${{ inputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GETCH_SOURCES_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo "::error::Secret GETECH_SOURCES_TOKEN manquant"; exit 1; }
+          echo "Attache de l'APK à la release $TAG du dépôt getech-sms-desktop…"
+          gh release upload "$TAG" getech-sms-android.apk --clobber --repo koffi-13/getech-sms-desktop
+          echo "APK attaché : https://github.com/koffi-13/getech-sms-desktop/releases/tag/$TAG"
